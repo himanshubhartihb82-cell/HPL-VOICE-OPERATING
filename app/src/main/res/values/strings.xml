@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">HPL VOICE OPERATING</string>
+    <string name="accessibility_description">आपके voice command पर Back, Home, Recent Apps, scroll, button दबाना, text लिखना और screen पढ़ना। कोई data save या upload नहीं होता।</string>
+</resources>
