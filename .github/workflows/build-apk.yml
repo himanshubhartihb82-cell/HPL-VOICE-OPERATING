@@ -1,148 +1,49 @@
-name: Build HPL APK
+name: Build APK
 
 on:
   push:
   workflow_dispatch:
 
-permissions:
-  contents: write
-
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  apk:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - name: Code lena
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # Agar repository mein sirf project ZIP upload ki hai to use khol lo
-      - name: Project dhoondhna
+      # If only the project ZIP was uploaded to the repository, unpack it first.
+      - name: Unpack project ZIP if needed
         run: |
-          if [ ! -f scripts/prepare_engine.py ]; then
-            zipfile=$(find . -maxdepth 1 -iname '*.zip' | head -n 1)
-            if [ -z "$zipfile" ]; then
-              echo "::error::Na scripts/prepare_engine.py mila, na project ZIP. README dekhein."
-              exit 1
-            fi
-            unzip -q "$zipfile" -d "$RUNNER_TEMP/unzipped"
-            found=$(find "$RUNNER_TEMP/unzipped" -path '*/scripts/prepare_engine.py' | head -n 1)
-            if [ -z "$found" ]; then
-              echo "::error::ZIP ke andar project nahi mila."
-              exit 1
-            fi
-            src=$(dirname "$(dirname "$found")")
-            cp -r "$src/app" "$src/scripts" .
-            cp "$src/README.md" "$src/LICENSE" . 2>/dev/null || true
+          if [ ! -f settings.gradle.kts ]; then
+            zip=$(ls HPL-Voice-Operating*.zip | head -n 1)
+            unzip -q -o "$zip" -d _unzipped
+            cp -a _unzipped/HPL-Voice-Operating/. .
           fi
 
-      - name: Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # GitHub runner mein Android SDK pehle se hai, isliye seedha wahi use karte hain
-      - name: Android SDK
-        run: |
-          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$sdkmanager" --licenses > /dev/null || true
-          "$sdkmanager" "platform-tools" "platforms;android-36" "ndk;29.0.14206865"
-
-      - name: SWIG
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y swig
-
-      - name: Gradle cache
-        uses: actions/cache@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-hpl-${{ hashFiles('scripts/prepare_engine.py') }}
+          gradle-version: "8.11.1"
 
-      # Ek hi debug key bar-bar use ho, taaki nayi APK purani ke upar install ho sake
-      - name: Signing key cache
-        uses: actions/cache@v4
+      - name: Download offline voice models
+        run: bash scripts/download_models.sh
+
+      - name: Unit tests
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: Build APKs
+        run: gradle assembleDebug assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
         with:
-          path: ~/.android/debug.keystore
-          key: hpl-debug-keystore-v1
+          name: HPL-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
 
-      - name: OpenVPN engine jodna
-        run: python3 scripts/prepare_engine.py
-
-      - name: Poora source ZIP
-        run: |
-          mkdir -p out
-          zip -qr out/HPL-IP-Changer-Pro-full-source.zip engine app scripts README.md LICENSE .github -x '*/.git/*' '*/.git'
-
-      - name: Signing setup
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          mkdir -p ~/.gradle ~/.android
-          props=~/.gradle/gradle.properties
-          echo "org.gradle.jvmargs=-Xmx4096M" > "$props"
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/hpl.jks"
-            {
-              echo "keystoreO2File=$RUNNER_TEMP/hpl.jks"
-              echo "keystoreO2Password=$KEYSTORE_PASSWORD"
-              echo "keystoreO2Alias=$KEY_ALIAS"
-              echo "keystoreO2AliasPassword=$KEY_PASSWORD"
-            } >> "$props"
-          else
-            if [ ! -f ~/.android/debug.keystore ]; then
-              keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
-                -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-            fi
-            echo "icsopenvpnDebugSign=true" >> "$props"
-          fi
-
-      - name: APK banana (20-40 minute lag sakte hain)
-        working-directory: engine
-        run: |
-          chmod +x gradlew
-          ./gradlew :main:assembleSkeletonOvpn2Release --stacktrace
-
-      - name: APK ikattha karna
-        run: |
-          found=0
-          for abi in universal arm64-v8a armeabi-v7a x86_64; do
-            apk=$(find engine/main/build/outputs/apk -name "*${abi}*.apk" | head -n 1)
-            if [ -n "$apk" ]; then
-              cp "$apk" "out/HPL-IP-Changer-Pro-${abi}.apk"
-              found=1
-            fi
-          done
-          [ "$found" = 1 ] || { echo "::error::APK nahi bani"; exit 1; }
-          ls -lh out
-
-      - name: APK artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: HPL-IP-Changer-Pro-APK
-          path: out/*.apk
-
-      - name: Full source artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: HPL-full-source
-          path: out/HPL-IP-Changer-Pro-full-source.zip
-
-      - name: Release banana (seedha APK download)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "build-${{ github.run_number }}" out/* \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --title "HPL IP Changer Pro - Build ${{ github.run_number }}" \
-            --notes "Phone ke liye HPL-IP-Changer-Pro-universal.apk download karein. Source code (GPL v2) bhi saath mein hai."
+          name: HPL-release-apk
+          path: app/build/outputs/apk/release/*.apk
