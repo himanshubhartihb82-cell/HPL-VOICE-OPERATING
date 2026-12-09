@@ -1,20 +1,17 @@
 package com.hpl.voiceoperating.voice
 
 import android.content.Context
-import android.content.Intent
 import com.hpl.voiceoperating.ai.ActionExecutor
 import com.hpl.voiceoperating.ai.CommandParser
-import com.hpl.voiceoperating.ai.IntentProcessor
 import com.hpl.voiceoperating.ai.Interaction
-import com.hpl.voiceoperating.ai.TaskPlanner
-import com.hpl.voiceoperating.database.AppDatabase
-import com.hpl.voiceoperating.database.HistoryEntity
-import com.hpl.voiceoperating.database.SettingsStore
+import com.hpl.voiceoperating.data.Settings
+import com.hpl.voiceoperating.data.VoiceCommand
+import com.hpl.voiceoperating.i18n.Strings
 import com.hpl.voiceoperating.models.AssistantState
 import com.hpl.voiceoperating.models.TaskAction
-import com.hpl.voiceoperating.security.AuthenticationManager
 import com.hpl.voiceoperating.security.PermissionManager
-import com.hpl.voiceoperating.services.VoiceForegroundService
+import com.hpl.voiceoperating.utils.DeviceUtils
+import com.hpl.voiceoperating.utils.TextUtils
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,20 +28,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-data class Confirmation(val title: String, val preview: String, val answer: CompletableDeferred<Boolean>)
+data class Confirmation(val question: String, val preview: String, val answer: CompletableDeferred<Boolean>)
 
-/** Owns the microphone and the conversation: standby (wake word) -> listening -> acting -> standby. */
+/** Owns the microphone: standby (offline triggers) -> listening -> acting -> standby. */
 class VoiceSessionManager(
     private val context: Context,
-    private val settings: SettingsStore,
+    private val settings: Settings,
     private val permissions: PermissionManager,
-    private val db: AppDatabase,
-    private val processor: IntentProcessor,
-    private val planner: TaskPlanner,
     private val executor: ActionExecutor,
-    private val auth: AuthenticationManager,
-    private val speaker: SpeakerVerificationManager,
-    private val enrollment: VoiceEnrollmentManager
+    val translator: SpeechTranslator
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val wake = WakeWordEngine(context)
@@ -59,15 +51,19 @@ class VoiceSessionManager(
     val state: StateFlow<AssistantState> = _state
     private val _lastCommand = MutableStateFlow("")
     val lastCommand: StateFlow<String> = _lastCommand
-    private val _lastResponse = MutableStateFlow("")
-    val lastResponse: StateFlow<String> = _lastResponse
+    private val _lastReply = MutableStateFlow("")
+    val lastReply: StateFlow<String> = _lastReply
+    private val _heard = MutableStateFlow("")
+    val heard: StateFlow<String> = _heard
     private val _confirmation = MutableStateFlow<Confirmation?>(null)
     val confirmation: StateFlow<Confirmation?> = _confirmation
+
+    private val busy get() = sessionJob?.isActive == true
 
     fun onServiceStarted(activateNow: Boolean) {
         serviceRunning = true
         if (activateNow) activate()
-        else if (sessionJob?.isActive != true) scope.launch { standby() }
+        else if (!busy) scope.launch { standby() }
     }
 
     fun onServiceStopped() {
@@ -80,14 +76,14 @@ class VoiceSessionManager(
         }
     }
 
-    /** Re-reads wake word settings. */
+    /** Re-reads wake words and saved commands. */
     fun refresh() {
-        if (serviceRunning && sessionJob?.isActive != true && !micBorrowed) scope.launch { standby() }
+        if (serviceRunning && !busy && !micBorrowed) scope.launch { standby() }
     }
 
     fun activate() {
-        if (!settings.assistantEnabled || sessionJob?.isActive == true || micBorrowed) return
-        sessionJob = scope.launch { runSession() }
+        if (busy || micBorrowed) return
+        sessionJob = scope.launch { conversation() }
     }
 
     fun stopSession() {
@@ -95,13 +91,13 @@ class VoiceSessionManager(
         sessionJob?.cancel()
     }
 
-    /** Frees the microphone for voice enrollment, then restores standby. */
-    suspend fun <T> withMicrophone(block: suspend () -> T): T {
+    /** Records how the offline recognizer hears the user's phrase. */
+    suspend fun teach(): String {
         micBorrowed = true
         try {
             sessionJob?.cancelAndJoin()
             wake.stop()
-            return block()
+            return wake.transcribe(3)
         } finally {
             micBorrowed = false
             refresh()
@@ -115,39 +111,66 @@ class VoiceSessionManager(
             return
         }
         _state.value = AssistantState.STANDBY
-        if (settings.wakeEnabled && permissions.mic()) {
-            wake.start(
-                settings.activeWakeWords(),
-                onDetected = { scope.launch { activate() } },
-                onError = { message -> _lastResponse.value = message }
-            )
+        if (!settings.wakeEnabled || !permissions.mic()) return
+
+        // Saved commands come first so that they win over the wake word.
+        val phrases = mutableListOf<String>()
+        val targets = mutableListOf<VoiceCommand?>()
+        settings.commands.forEach { command ->
+            (listOf(command.phrase) + command.heard).forEach { phrases.add(it); targets.add(command) }
+        }
+        (WakeMatcher.builtIn + settings.wakeWords).forEach { phrases.add(it); targets.add(null) }
+
+        wake.start(
+            phrases,
+            onHeard = { _heard.value = it.takeLast(80) },
+            onDetected = { index -> scope.launch { triggered(targets[index]) } },
+            onError = { _lastReply.value = executor.text(it) }
+        )
+    }
+
+    private fun triggered(command: VoiceCommand?) {
+        if (busy || micBorrowed) return
+        DeviceUtils.wakeScreen(context)
+        if (command == null) {
+            activate()
+            return
+        }
+        sessionJob = scope.launch {
+            try {
+                wake.stop()
+                _lastCommand.value = command.phrase
+                runActions(actionsFor(command), Talker(true))
+            } finally {
+                finishSession()
+            }
         }
     }
 
-    private suspend fun runSession() {
-        val voice = Conversation(true)
+    private suspend fun conversation() {
+        val talker = Talker(true)
         try {
             wake.stop()
-            speak(executor.say("जी बताइए, मैं आपकी क्या मदद कर सकता हूँ?", "Yes, how can I help you?"))
+            speak(executor.text("greeting"))
             var lastHeard = System.currentTimeMillis()
             var errors = 0
             while (true) {
                 _state.value = AssistantState.LISTENING
-                when (val result = stt.listen(settings.language, settings.preferOffline)) {
+                when (val result = stt.listen(settings.speechLanguage)) {
                     is SpeechResult.Text -> {
                         errors = 0
-                        val end = handle(result.text, voice, true)
+                        val end = handle(result.alternatives, talker)
                         if (end || !settings.continuous) break
                         lastHeard = System.currentTimeMillis()
                     }
                     is SpeechResult.Silence -> {
-                        if (System.currentTimeMillis() - lastHeard > settings.timeoutSeconds * 1000L) break
+                        if (System.currentTimeMillis() - lastHeard > 15_000) break
                         delay(200)
                     }
                     is SpeechResult.Error -> {
-                        _lastResponse.value = result.message
+                        _lastReply.value = executor.text(result.key)
                         if (result.fatal || ++errors >= 3) {
-                            speak(result.message)
+                            speak(executor.text(result.key))
                             break
                         }
                         delay(800)
@@ -155,129 +178,132 @@ class VoiceSessionManager(
                 }
             }
         } finally {
-            withContext(NonCancellable) {
-                _confirmation.value = null
-                if (!micBorrowed) {
-                    standby()
-                    // Nothing left to listen for: remove the notification and release the mic service.
-                    if (serviceRunning && !settings.wakeEnabled) {
-                        context.stopService(Intent(context, VoiceForegroundService::class.java))
-                    }
-                }
-            }
+            finishSession()
         }
     }
 
-    /** Typed commands from the chat screen. Returns the reply text. */
-    suspend fun submitText(text: String): String = handleText(text)
-
-    private suspend fun handleText(text: String): String {
-        val chat = Conversation(false)
-        handle(text, chat, false)
-        return chat.replies.joinToString("\n").ifBlank { _lastResponse.value }
+    private suspend fun finishSession(): Unit = withContext(NonCancellable) {
+        _confirmation.value = null
+        if (!micBorrowed) standby()
     }
 
-    /** Returns true when the conversation should end. */
-    private suspend fun handle(text: String, io: Conversation, voice: Boolean): Boolean = commandLock.withLock {
-        _lastCommand.value = text
-        _state.value = AssistantState.PROCESSING
-        executor.endSessionRequested = false
-        val plan = processor.process(text)
-
-        if (plan.actions.singleOrNull() is TaskAction.Stop) {
-            io.report(executor.say("Assistant बंद किया जा रहा है।", "Stopping the assistant."))
-            if (!voice) restoreState()
-            return@withLock true
-        }
-        if (plan.requiresOwner && !verifyOwner(io, voice)) {
-            val message = executor.say(
-                "Voice Verification सफल नहीं हुई। कृपया दोबारा कोशिश करें।",
-                "Verification failed. Please try again."
-            )
-            io.report(message)
-            log(text, message, false)
-            if (!voice) restoreState()
-            return@withLock false
-        }
-        val results = planner.run(plan.actions, io)
-        log(text, results.joinToString(" ") { it.message }, results.all { it.ok })
-        if (!voice) restoreState()
-        executor.endSessionRequested
-    }
-
-    private fun restoreState() {
+    /** Typed commands from the home screen. */
+    suspend fun submitText(text: String) {
+        handle(listOf(text), Talker(false))
         _state.value = if (serviceRunning) AssistantState.STANDBY else AssistantState.OFFLINE
     }
 
-    private suspend fun log(command: String, result: String, ok: Boolean) {
-        db.history().add(HistoryEntity(time = System.currentTimeMillis(), command = command, result = result.take(300), success = ok))
+    private fun savedCommand(alternatives: List<String>): VoiceCommand? {
+        val said = alternatives.map { TextUtils.toLatin(TextUtils.normalize(it)) }
+        return settings.commands.firstOrNull { TextUtils.toLatin(TextUtils.normalize(it.phrase)) in said }
     }
 
-    private suspend fun verifyOwner(io: Conversation, voice: Boolean): Boolean {
-        if (!settings.privateCommands) return false
-        if (voice && enrollment.profile() != null && speaker.available()) {
-            speak(executor.say("पहचान के लिए बोलिए: मेरा फोन मेरी आवाज़ से नियंत्रित होगा।",
-                "To verify, say: my phone is controlled by my voice."))
-            _state.value = AssistantState.LISTENING
-            val sample = speaker.capture(5)
-            _state.value = AssistantState.PROCESSING
-            if (sample != null && enrollment.score(sample) >= settings.voiceThreshold) return true
-            speak(executor.say("आवाज़ match नहीं हुई।", "Your voice did not match."))
+    private fun actionsFor(command: VoiceCommand): List<TaskAction> =
+        if (command.packageName.isNotBlank()) listOf(TaskAction.OpenPackage(command.packageName))
+        else CommandParser.parseAll(command.command)
+
+    private suspend fun understand(alternatives: List<String>, talker: Talker): List<TaskAction> {
+        savedCommand(alternatives)?.let { return actionsFor(it) }
+        val tag = settings.speechLanguage
+        if (translator.needed(tag)) {
+            val english = translator.toEnglish(alternatives.first(), tag)
+            if (english == null) {
+                talker.say(executor.text("pack_failed"))
+                return emptyList()
+            }
+            // A dictated message must stay in the user's own words, so ask for it again.
+            return CommandParser.parseAll(english).map {
+                if (it is TaskAction.Message) it.copy(text = "") else it
+            }
         }
-        return settings.deviceAuthFallback && io.deviceAuth("Private command")
+        // The recognizer gives several guesses: use the first one that makes sense.
+        for (text in alternatives) {
+            val actions = CommandParser.parseAll(text)
+            if (actions.none { it is TaskAction.Unknown }) return actions
+        }
+        return CommandParser.parseAll(alternatives.first())
     }
 
-    private suspend fun speak(text: String) {
-        _lastResponse.value = text
-        if (!settings.voiceResponse) return
+    /** Returns true when the conversation should end. */
+    private suspend fun handle(alternatives: List<String>, talker: Talker): Boolean = commandLock.withLock {
+        _lastCommand.value = alternatives.first()
+        _state.value = AssistantState.PROCESSING
+        val actions = understand(alternatives, talker)
+        if (actions.singleOrNull() is TaskAction.Stop) {
+            talker.say(executor.text("stopping"))
+            true
+        } else {
+            runActions(actions, talker)
+            false
+        }
+    }
+
+    private suspend fun runActions(actions: List<TaskAction>, talker: Talker) {
+        actions.forEachIndexed { index, action ->
+            _state.value = AssistantState.PROCESSING
+            val result = try {
+                executor.execute(action, talker)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                com.hpl.voiceoperating.ai.StepResult(false, executor.text("failed"))
+            }
+            talker.say(result.message)
+            // Give a freshly opened app time to appear before the next step.
+            if (index < actions.lastIndex) delay(1200)
+        }
+    }
+
+    private suspend fun speak(message: String) {
+        _lastReply.value = message
+        if (!settings.voiceReply) return
         _state.value = AssistantState.SPEAKING
-        tts.speak(text, settings.language)
+        tts.speak(message, Strings.localeTag(settings.appLanguage))
     }
 
     fun answerConfirmation(yes: Boolean) {
         _confirmation.value?.answer?.complete(yes)
     }
 
-    private inner class Conversation(val voice: Boolean) : Interaction {
-        val replies = mutableListOf<String>()
-
-        override suspend fun report(message: String) {
-            replies.add(message)
-            if (voice) speak(message) else _lastResponse.value = message
+    private inner class Talker(val voice: Boolean) : Interaction {
+        override suspend fun say(message: String) {
+            if (voice) speak(message) else _lastReply.value = message
         }
-
-        override suspend fun deviceAuth(title: String): Boolean = auth.authenticate(title)
 
         override suspend fun ask(question: String): String? {
             if (!voice) {
-                replies.add(question)
+                _lastReply.value = question
                 return null
             }
             speak(question)
             _state.value = AssistantState.LISTENING
-            return (stt.listen(settings.language, settings.preferOffline) as? SpeechResult.Text)?.text
+            return (stt.listen(settings.speechLanguage) as? SpeechResult.Text)?.alternatives?.first()
         }
 
-        /** Answered by voice ("हां"/"नहीं") or with the on-screen buttons. No answer means no. */
-        override suspend fun confirm(title: String, preview: String): Boolean {
+        /** Answered by voice or with the buttons. No answer means no. */
+        override suspend fun confirm(question: String, preview: String): Boolean {
             val answer = CompletableDeferred<Boolean>()
-            _confirmation.value = Confirmation(title, preview, answer)
+            _confirmation.value = Confirmation(question, preview, answer)
             var listener: Job? = null
             try {
                 if (voice) {
-                    speak("$title $preview। " + executor.say("हां या नहीं बोलिए।", "Say yes or no."))
+                    speak("$question $preview. " + executor.text("yes_no"))
                     listener = scope.launch {
                         var tries = 0
                         while (!answer.isCompleted && tries++ < 3) {
                             _state.value = AssistantState.LISTENING
-                            val heard = (stt.listen(settings.language, settings.preferOffline) as? SpeechResult.Text)?.text ?: continue
-                            if (CommandParser.isNo(heard)) answer.complete(false)
-                            else if (CommandParser.isYes(heard)) answer.complete(true)
+                            var said = (stt.listen(settings.speechLanguage) as? SpeechResult.Text)?.alternatives?.first()
+                                ?: continue
+                            if (translator.needed(settings.speechLanguage)) {
+                                said = translator.toEnglish(said, settings.speechLanguage) ?: said
+                            }
+                            if (CommandParser.isNo(said)) answer.complete(false)
+                            else if (CommandParser.isYes(said)) answer.complete(true)
                         }
                         answer.complete(false)
                     }
                 }
-                return withTimeoutOrNull(60_000) { answer.await() } ?: false
+                return withTimeoutOrNull(45_000) { answer.await() } ?: false
             } finally {
                 listener?.cancel()
                 _confirmation.value = null

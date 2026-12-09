@@ -57,6 +57,10 @@ class AccessibilityController : AccessibilityService() {
     private fun label(node: AccessibilityNodeInfo): String =
         (node.text ?: node.contentDescription)?.toString().orEmpty()
 
+    /** True when something on screen is clearly named like [spoken]. */
+    fun hasLabel(spoken: String): Boolean =
+        nodes().any { label(it).isNotBlank() && TextUtils.matchScore(spoken, label(it)) >= 95 }
+
     fun click(spoken: String): Boolean {
         var node: AccessibilityNodeInfo? =
             TextUtils.best(spoken, nodes().filter { label(it).isNotBlank() }) { label(it) }

@@ -3,6 +3,7 @@ package com.hpl.voiceoperating.ai
 import com.hpl.voiceoperating.models.CameraKind
 import com.hpl.voiceoperating.models.InfoKind
 import com.hpl.voiceoperating.models.LevelKind
+import com.hpl.voiceoperating.models.MediaKind
 import com.hpl.voiceoperating.models.NavKind
 import com.hpl.voiceoperating.models.ScrollDir
 import com.hpl.voiceoperating.models.TaskAction
@@ -42,7 +43,7 @@ object CommandParser {
     private val messageShort = rx("^(?:please )?(?:message|text|$WA) (.+?) (?:that|saying) (.+)$")
 
     private val callHindi = rx("^(.+?) (?:को|ko) (?:एक |ek )?(?:call|कॉल|काल|फोन|phone)(?: (?:करो|करें|कीजिए|करना|कर दो|लगाओ|लगा दो|मिलाओ|karo|kar do|lagao|laga do|milao))?$")
-    private val callEnglish = rx("^(?:please )?(?:call|dial|कॉल) (?:to )?(.+)$")
+    private val callEnglish = rx("^(?:please )?(?:make a (?:phone )?call to|call|dial|ring|कॉल) (?:to )?(?:my )?(.+)$")
 
     private fun clean(s: String): String =
         TextUtils.unify(s.replace(Regex("[!?।\"]"), " ").replace(Regex("[.,]+(?=\\s|$)"), " "))
@@ -58,11 +59,6 @@ object CommandParser {
             val f = leading.firstOrNull { t.lowercase().startsWith("$it ") } ?: return t
             t = t.substring(f.length + 1).trim()
         }
-    }
-
-    fun isPrivate(text: String): Boolean {
-        val t = TextUtils.normalize(text)
-        return t.hasAny("private", "personal", "प्राइवेट", "पर्सनल", "निजी", "security", "सिक्योरिटी")
     }
 
     fun isYes(text: String): Boolean {
@@ -86,15 +82,15 @@ object CommandParser {
     }
 
     /** Splits "open X and search Y" style requests into several actions. */
-    fun parseAll(input: String, modeNames: List<String> = emptyList()): List<TaskAction> {
-        val whole = parse(input, modeNames)
+    fun parseAll(input: String): List<TaskAction> {
+        val whole = parse(input)
         // Never cut a dictated message in half.
         if (whole is TaskAction.Message) return listOf(whole)
         val parts = clean(input)
             .split(rx(" (?:और फिर|और उसके बाद|उसके बाद|और|फिर|and then|and|then|aur phir|aur|phir) "))
             .map { it.trim() }.filter { it.isNotEmpty() }
         if (parts.size < 2) return listOf(whole)
-        val actions = parts.map { parse(it, modeNames) }
+        val actions = parts.map { parse(it) }
         if (actions.any { it is TaskAction.Unknown }) return listOf(whole)
         return merge(actions)
     }
@@ -117,9 +113,9 @@ object CommandParser {
         return out
     }
 
-    fun parse(input: String, modeNames: List<String> = emptyList()): TaskAction {
-        val text = stripFillers(clean(input))
-        val t = stripFillers(TextUtils.normalize(input))
+    fun parse(input: String): TaskAction {
+        val text = plainEnglish(stripFillers(clean(input)))
+        val t = plainEnglish(stripFillers(TextUtils.normalize(input)))
         if (t.isEmpty()) return TaskAction.Unknown(input)
 
         message(text)?.let { return it }
@@ -129,6 +125,7 @@ object CommandParser {
         }
 
         if (isStop(t)) return TaskAction.Stop
+        phone(t)?.let { return it }
         search(text)?.let { return it }
 
         val off = t.hasWord("बंद", "band", "off", "ऑफ", "बुझा", "बुझाओ", "bujhao", "disable", "stop", "हटाओ")
@@ -138,8 +135,6 @@ object CommandParser {
 
         if (t.hasWord("dnd", "डीएनडी") || t.hasAny("do not disturb", "डू नॉट डिस्टर्ब"))
             return TaskAction.Dnd(!off)
-
-        mode(t, modeNames)?.let { return it }
 
         if (t.hasAny("brightness", "ब्राइटनेस", "रोशनी", "चमक"))
             level(t)?.let { return TaskAction.Brightness(it.first, it.second) }
@@ -159,7 +154,6 @@ object CommandParser {
         cameraOrGallery(t)?.let { return it }
         navigation(t)?.let { return it }
 
-        if (t.hasAny("security settings", "सिक्योरिटी सेटिंग")) return TaskAction.SecuritySettings
         if (t.hasAny("read screen", "read the screen", "स्क्रीन पढ़", "screen padho", "screen padh"))
             return TaskAction.ReadScreen
 
@@ -174,6 +168,71 @@ object CommandParser {
 
         openApp(text)?.let { return it }
         return TaskAction.Unknown(input)
+    }
+
+    /** Turns polite or translated English into the short forms the rules below expect. */
+    private fun plainEnglish(s: String): String = s
+        .replace(rx("^(?:please |can you |could you |would you |i want to |i want you to )+"), "")
+        .replace(rx("^(?:turn|switch) (on|off|up|down) (?:the |my )?(.+)$"), "$2 $1")
+        .replace(rx("^(?:turn|switch) (?:the |my )?(.+) (on|off|up|down)$"), "$1 $2")
+        .replace(rx(" please$"), "")
+        .trim()
+
+    /** Lock, screenshot, media, alarm, timer and connectivity commands. */
+    private fun phone(t: String): TaskAction? {
+        if (t.hasWord("unlock", "अनलॉक") || t.hasAny("lock खोल", "लॉक खोल", "lock khol", "lock हटा", "लॉक हटा"))
+            return TaskAction.Unlock
+        if (t.hasAny("screenshot", "screen shot", "स्क्रीनशॉट", "स्क्रीन शॉट")) return TaskAction.Screenshot
+        val lockWord = t.hasWord("lock", "लॉक")
+        if (lockWord && t.hasAny("phone", "फोन", "screen", "स्क्रीन", "mobile", "मोबाइल")) return TaskAction.LockPhone
+        if (t.hasAny("screen off", "स्क्रीन बंद", "screen band")) return TaskAction.LockPhone
+        if (t.hasAny("quick settings", "क्विक सेटिंग", "control panel", "कंट्रोल पैनल")) return TaskAction.QuickSettings
+
+        val toggles = t.hasWord("on", "off", "ऑन", "ऑफ", "चालू", "बंद", "chalu", "band", "settings", "सेटिंग", "enable", "disable")
+        if (toggles && (t.hasAny("wifi", "wi fi", "वाईफाई", "वाई फाई") || t.hasWord("internet", "इंटरनेट", "data", "डेटा")))
+            return TaskAction.Connectivity(false)
+        if (toggles && t.hasAny("bluetooth", "ब्लूटूथ")) return TaskAction.Connectivity(true)
+
+        if (t.hasAny("alarm", "अलार्म")) alarm(t)?.let { return it }
+        if (t.hasAny("timer", "टाइमर")) timer(t)?.let { return it }
+        return media(t)
+    }
+
+    private fun alarm(t: String): TaskAction? {
+        val m = Regex("(\\d{1,2})(?:[ :](\\d{2}))?").find(t) ?: return null
+        var hour = m.groupValues[1].toInt()
+        val minute = m.groupValues[2].toIntOrNull() ?: 0
+        val evening = t.hasAny("pm", "p m", "शाम", "रात", "दोपहर", "shaam", "sham", "raat", "evening", "night", "afternoon")
+        if (evening && hour < 12) hour += 12
+        if (!evening && hour == 12 && t.hasAny("am", "सुबह")) hour = 0
+        return if (hour in 0..23 && minute in 0..59) TaskAction.Alarm(hour, minute) else null
+    }
+
+    private fun timer(t: String): TaskAction? {
+        val n = Regex("(\\d{1,4})").find(t)?.value?.toInt() ?: return null
+        val unit = when {
+            t.hasAny("second", "सेकंड", "सेकेंड") -> 1
+            t.hasAny("hour", "घंटे", "घंटा", "ghante", "ghanta") -> 3600
+            else -> 60
+        }
+        return TaskAction.Timer(n * unit)
+    }
+
+    private val songWords = listOf("गाना", "गाने", "गीत", "song", "songs", "gana", "gaana", "gaane", "music", "म्यूजिक", "संगीत", "track")
+
+    private fun media(t: String): TaskAction? {
+        val words = t.split(" ")
+        val songs = songWords.map { TextUtils.unify(it) }
+        if (words.none { it in songs }) return null
+        if (t.hasWord("next", "अगला", "agla", "नेक्स्ट", "skip")) return TaskAction.Media(MediaKind.NEXT)
+        if (t.hasWord("previous", "पिछला", "pichla", "प्रीवियस")) return TaskAction.Media(MediaKind.PREVIOUS)
+        if (t.hasWord("pause", "stop", "रोको", "roko", "बंद", "band", "पॉज")) return TaskAction.Media(MediaKind.PAUSE)
+        if (!t.hasWord("play", "चलाओ", "बजाओ", "सुनाओ", "chalao", "bajao", "sunao", "resume", "प्ले", "शुरू")) return null
+        val filler = listOf("play", "चलाओ", "बजाओ", "सुनाओ", "chalao", "bajao", "sunao", "resume", "प्ले", "शुरू", "करो", "karo",
+            "a", "the", "some", "कोई", "एक", "ek", "koi", "my", "मेरा", "का", "के", "ka", "ke").map { TextUtils.unify(it) }
+        val rest = words.filter { it !in songs && it !in filler }
+        return if (rest.isEmpty()) TaskAction.Media(MediaKind.PLAY)
+        else TaskAction.YouTubeSearch(rest.joinToString(" ") + " song")
     }
 
     private fun isStop(t: String): Boolean {
@@ -202,19 +261,6 @@ object CommandParser {
         return null
     }
 
-    private fun mode(t: String, names: List<String>): TaskAction? {
-        val m = rx("^(.+?) (?:mode|मोड)(?: .*)?$").find(t)
-            ?: rx("^(?:start|activate|enable|turn on) (.+?) (?:mode|मोड)$").find(t) ?: return null
-        val spoken = m.groupValues[1]
-            .replace(rx("^(?:start|activate|enable|turn on) "), "").trim()
-        val aliases = mapOf("स्टडी" to "study", "पढ़ाई" to "study", "padhai" to "study", "नाइट" to "night", "रात" to "night", "ऑफिस" to "office")
-            .mapKeys { TextUtils.unify(it.key) }
-        val wanted = aliases[spoken] ?: spoken
-        val all = (names + listOf("study", "night", "office")).distinct()
-        val found = TextUtils.best(wanted, all) { it } ?: return null
-        return TaskAction.Mode(found)
-    }
-
     private fun level(t: String): Pair<LevelKind, Int>? {
         val percent = Regex("(\\d{1,3})").find(t)?.value?.toInt()?.coerceIn(0, 100)
         return when {
@@ -223,8 +269,8 @@ object CommandParser {
             percent != null -> LevelKind.SET to percent
             t.hasAny("maximum", "मैक्सिमम", "सबसे ज्यादा", "सबसे तेज") || t.hasWord("max", "full", "फुल", "पूरी", "पूरा", "puri") -> LevelKind.MAX to -1
             t.hasAny("minimum", "मिनिमम", "सबसे कम") || t.hasWord("min") -> LevelKind.MIN to -1
-            t.hasAny("बढ़ा", "badha", "badhao", "increase", "ज्यादा", "zyada", "तेज", "tez") || t.hasWord("up", "अप") -> LevelKind.UP to -1
-            t.hasAny("घटा", "ghata", "decrease", "धीमी", "धीमा", "dheere", "धीरे") || t.hasWord("कम", "kam", "down", "डाउन", "low", "lower") -> LevelKind.DOWN to -1
+            t.hasAny("बढ़ा", "badha", "badhao", "increase", "raise", "ज्यादा", "zyada", "तेज", "tez") || t.hasWord("up", "अप") -> LevelKind.UP to -1
+            t.hasAny("घटा", "ghata", "decrease", "reduce", "धीमी", "धीमा", "dheere", "धीरे") || t.hasWord("कम", "kam", "down", "डाउन", "low", "lower") -> LevelKind.DOWN to -1
             else -> null
         }
     }
@@ -281,7 +327,7 @@ object CommandParser {
             ?: rx("^(?:open|launch|start|ओपन) (.+)$").find(text)?.groupValues?.get(1)
             ?: return null
         var name = " ${TextUtils.normalize(raw)} "
-        for (f in listOf("मेरा", "मेरी", "मेरे", "mera", "meri", "my", "the", "app", "ऐप", "एप", "को", "ko", "private", "personal", "प्राइवेट", "पर्सनल", "निजी"))
+        for (f in listOf("मेरा", "मेरी", "मेरे", "mera", "meri", "my", "the", "app", "application", "ऐप", "एप", "को", "ko"))
             name = name.replace(" ${TextUtils.unify(f)} ", " ")
         name = name.trim()
         return if (name.isEmpty()) null else TaskAction.OpenApp(name)

@@ -34,7 +34,7 @@ class TextToSpeechManager(context: Context) {
     /** Suspends until the sentence has been spoken, so the mic does not hear it. */
     suspend fun speak(text: String, language: String) {
         if (withTimeoutOrNull(4_000) { ready.await() } != true) return
-        tts.language = if (language == "en") Locale("en", "IN") else Locale("hi", "IN")
+        tts.language = Locale.forLanguageTag(language)
         val id = UUID.randomUUID().toString()
         val done = CompletableDeferred<Unit>()
         waiting[id] = done

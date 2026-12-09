@@ -27,6 +27,14 @@ object AppUtils {
         }
     }
 
+    /** Translated speech says "father" while the contact is saved as "Papa". */
+    private val relations = listOf(
+        listOf("papa", "father", "dad", "daddy", "pitaji", "पापा", "पिताजी"),
+        listOf("mummy", "mother", "mom", "mum", "maa", "mamma", "मम्मी", "मां"),
+        listOf("bhai", "bhaiya", "brother", "भाई", "भैया"),
+        listOf("didi", "sister", "behen", "दीदी", "बहन")
+    )
+
     /** Best matching contacts for a spoken name. Requires READ_CONTACTS. */
     fun findContacts(context: Context, spoken: String): List<Contact> {
         if (spoken.count { it.isDigit() } >= 5 && spoken.all { it.isDigit() || it in "+ -" }) {
@@ -46,7 +54,9 @@ object AppUtils {
                 all.add(Contact(name, number))
             }
         }
-        val scored = all.map { it to TextUtils.matchScore(spoken, it.name) }.filter { it.second >= 60 }
+        val names = relations.firstOrNull { group -> group.any { it.equals(spoken.trim(), true) } } ?: listOf(spoken)
+        val scored = all.map { contact -> contact to names.maxOf { TextUtils.matchScore(it, contact.name) } }
+            .filter { it.second >= 60 }
         val top = scored.maxOfOrNull { it.second } ?: return emptyList()
         return scored.filter { it.second == top }.map { it.first }
             .distinctBy { it.name + it.number.filter(Char::isDigit).takeLast(10) }

@@ -1,12 +1,14 @@
 package com.hpl.voiceoperating.security
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.hpl.voiceoperating.services.AccessibilityController
@@ -19,6 +21,7 @@ class PermissionManager(private val context: Context) {
     fun writeSettings() = Settings.System.canWrite(context)
     fun overlay() = Settings.canDrawOverlays(context)
     fun dnd() = context.getSystemService(NotificationManager::class.java).isNotificationPolicyAccessGranted
+    fun battery() = context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
 
     fun accessibility(): Boolean {
         val enabled = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
@@ -32,4 +35,7 @@ class PermissionManager(private val context: Context) {
     fun dndIntent() = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
     fun accessibilityIntent() = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
     fun appDetailsIntent() = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri())
+
+    @SuppressLint("BatteryLife")
+    fun batteryIntent() = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageUri())
 }

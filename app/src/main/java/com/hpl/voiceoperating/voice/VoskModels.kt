@@ -3,30 +3,18 @@ package com.hpl.voiceoperating.voice
 import android.content.Context
 import com.hpl.voiceoperating.BuildConfig
 import org.vosk.Model
-import org.vosk.SpeakerModel
 import java.io.File
 
-/**
- * Offline models bundled in assets (downloaded by scripts/download_models.sh at build time).
- * Calls are blocking: use from a background thread.
- */
+/** Offline model bundled in assets (scripts/download_models.sh). Calls are blocking. */
 object VoskModels {
     private var speech: Model? = null
-    private var speaker: SpeakerModel? = null
 
-    fun hasSpeech(context: Context) = !context.assets.list("model-wake").isNullOrEmpty()
-    fun hasSpeaker(context: Context) = !context.assets.list("model-spk").isNullOrEmpty()
+    fun available(context: Context) = !context.assets.list("model-wake").isNullOrEmpty()
 
     @Synchronized
     fun speech(context: Context): Model? {
-        if (speech == null && hasSpeech(context)) speech = Model(unpack(context, "model-wake").absolutePath)
+        if (speech == null && available(context)) speech = Model(unpack(context, "model-wake").absolutePath)
         return speech
-    }
-
-    @Synchronized
-    fun speaker(context: Context): SpeakerModel? {
-        if (speaker == null && hasSpeaker(context)) speaker = SpeakerModel(unpack(context, "model-spk").absolutePath)
-        return speaker
     }
 
     private fun unpack(context: Context, name: String): File {

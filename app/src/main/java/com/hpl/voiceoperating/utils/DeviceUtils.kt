@@ -9,12 +9,35 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.os.BatteryManager
+import android.os.PowerManager
 import android.provider.Settings
+import android.view.KeyEvent
 import com.hpl.voiceoperating.models.LevelKind
+import com.hpl.voiceoperating.models.MediaKind
 import kotlin.math.roundToInt
 
 object DeviceUtils {
-    fun isLocked(context: Context) = context.getSystemService(KeyguardManager::class.java).isDeviceLocked
+    fun isLocked(context: Context) = context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+
+    /** Turns the screen on when the wake word is heard. */
+    @Suppress("DEPRECATION")
+    fun wakeScreen(context: Context) {
+        context.getSystemService(PowerManager::class.java).newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "hpl:screen"
+        ).acquire(8_000)
+    }
+
+    fun media(context: Context, kind: MediaKind) {
+        val code = when (kind) {
+            MediaKind.PLAY -> KeyEvent.KEYCODE_MEDIA_PLAY
+            MediaKind.PAUSE -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            MediaKind.NEXT -> KeyEvent.KEYCODE_MEDIA_NEXT
+            MediaKind.PREVIOUS -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+        }
+        val audio = context.getSystemService(AudioManager::class.java)
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    }
 
     /** Changes media volume and returns the new level in percent. */
     fun volume(context: Context, kind: LevelKind, percent: Int): Int {

@@ -5,13 +5,21 @@ enum class ScrollDir { UP, DOWN, LEFT, RIGHT }
 enum class LevelKind { UP, DOWN, MAX, MIN, SET, MUTE }
 enum class CameraKind { OPEN, PHOTO, VIDEO_START, VIDEO_STOP }
 enum class InfoKind { TIME, DATE, DAY, BATTERY, CHARGING }
+enum class MediaKind { PLAY, PAUSE, NEXT, PREVIOUS }
 
 /** One thing the assistant can do. Produced by CommandParser, run by ActionExecutor. */
 sealed class TaskAction {
     object Stop : TaskAction()
     object Help : TaskAction()
     object ReadScreen : TaskAction()
-    object SecuritySettings : TaskAction()
+    object Unlock : TaskAction()
+    object LockPhone : TaskAction()
+    object Screenshot : TaskAction()
+    object QuickSettings : TaskAction()
+    data class Media(val kind: MediaKind) : TaskAction()
+    data class Alarm(val hour: Int, val minute: Int) : TaskAction()
+    data class Timer(val seconds: Int) : TaskAction()
+    data class Connectivity(val bluetooth: Boolean) : TaskAction()
     data class OpenApp(val name: String) : TaskAction()
     data class OpenPackage(val packageName: String) : TaskAction()
     data class Navigate(val kind: NavKind) : TaskAction()
@@ -27,7 +35,6 @@ sealed class TaskAction {
     data class Message(val contact: String, val text: String, val whatsApp: Boolean) : TaskAction()
     data class YouTubeSearch(val query: String) : TaskAction()
     data class WebSearch(val query: String) : TaskAction()
-    data class Mode(val name: String) : TaskAction()
     data class Click(val label: String) : TaskAction()
     data class TypeText(val text: String) : TaskAction()
     data class Unknown(val text: String) : TaskAction()
