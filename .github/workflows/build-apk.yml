@@ -11,14 +11,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # If only the project ZIP was uploaded to the repository, unpack it first.
-      - name: Unpack project ZIP if needed
+      # Always build from the newest ZIP if one is in the repository, after removing
+      # files left over from older versions.
+      - name: Prepare clean project
         run: |
-          if [ ! -f settings.gradle.kts ]; then
-            zip=$(ls HPL-Voice-Operating*.zip | head -n 1)
+          zip=$(ls HPL-Voice-Operating*.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$zip" ]; then
+            rm -rf app gradle .github/workflows/old 2>/dev/null || true
+            rm -f settings.gradle.kts build.gradle.kts gradle.properties gradlew gradlew.bat
             unzip -q -o "$zip" -d _unzipped
             cp -a _unzipped/HPL-Voice-Operating/. .
+            rm -rf _unzipped
           fi
+          # Safety net: files that no longer exist in the current version.
+          d=app/src/main/java/com/hpl/voiceoperating
+          rm -rf $d/database
+          rm -f $d/ai/IntentProcessor.kt $d/ai/TaskPlanner.kt $d/ai/AIService.kt
+          rm -f $d/security/AuthenticationManager.kt $d/security/SecureStorage.kt
+          rm -f $d/voice/SpeakerVerificationManager.kt $d/voice/VoiceEnrollmentManager.kt
+          rm -f $d/models/VoiceCommand.kt $d/models/VoiceProfile.kt
+          for f in AIChatScreen AppLauncherScreen CustomModeScreen InfoScreens OnboardingScreens SecurityScreen TaskScreen VoiceAssistantScreen VoiceCommandScreen; do
+            rm -f $d/ui/$f.kt
+          done
+          find app/src/main -name '*.kt' | sort
 
       - uses: actions/setup-java@v4
         with:
